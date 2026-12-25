@@ -2,6 +2,8 @@ import torch
 import os
 import shutil
 import tempfile
+import hashlib
+import json
 import numpy as np
 import onnx
 from onnx import TensorProto, numpy_helper
@@ -481,6 +483,67 @@ def _restore_weights(snapshot):
         param.data = data
 
 
+def _weights_map(onnx_path, weights):
+    """Finds the ONNX initializer that holds each weight, by content: constant folding renames some weights and
+    stores others transposed or reshaped. TensorRT exposes the engine weights under the initializer names.
+    `weights` are the dense tensors the ONNX was exported from.
+    Returns {weight key: [initializer name or None, weight shape, initializer shape, permutation or None, digest]}.
+    """
+    graph = onnx.load(onnx_path, load_external_data=False).graph
+    used = {name for node in graph.node for name in node.input}
+    torch_dtypes = {torch_dtype for torch_dtype, onnx_dtype in ONNX_DTYPE.items()
+                    if any(t.data_type == onnx_dtype and t.name in used for t in graph.initializer)}
+    by_bytes = {}
+    mapped = {}
+    for key, tensor in weights.items():
+        mapped[key] = [None, list(tensor.shape), None, None, None]
+        if not tensor.is_floating_point():
+            continue
+        tensor = tensor.detach().cpu()
+        for torch_dtype in torch_dtypes:
+            for perm in [None] if tensor.ndim < 2 else [None, list(reversed(range(tensor.ndim)))]:
+                flat = (tensor if perm is None else tensor.permute(*perm)).to(torch_dtype)
+                by_bytes.setdefault(hashlib.sha1(flat.contiguous().reshape(-1).view(torch.uint8).numpy()).hexdigest(), []).append((key, perm))
+    taken = set()
+    duplicated = set()
+    files = {}
+    try:
+        for initializer in graph.initializer:
+            if initializer.name not in used or initializer.data_type not in ONNX_DTYPE.values():
+                continue
+            if initializer.data_location == TensorProto.EXTERNAL:
+                external = {e.key: e.value for e in initializer.external_data}
+                location = os.path.join(os.path.dirname(onnx_path), external["location"])
+                if location not in files:
+                    files[location] = open(location, "rb")
+                files[location].seek(int(external["offset"]))
+                raw = files[location].read(int(external["length"]))
+            else:
+                raw = initializer.raw_data
+            digest = hashlib.sha1(raw).hexdigest()
+            same = by_bytes.get(digest, [])
+            candidates = [c for c in same if c[0] not in taken]
+            if not candidates:
+                for key in {c[0] for c in same}:  # the weight is in the graph a second time, changing one copy would be wrong
+                    mapped[key][0] = None
+                    duplicated.add(key)
+                continue
+            if len({c[0] for c in candidates}) > 1:  # identical tensors: the initializer name tells them apart when it was kept
+                candidates = [c for c in candidates if initializer.name in (c[0], "unet." + c[0])]
+            if not candidates:
+                continue
+            key, perm = min(candidates, key=lambda c: c[1] is not None)  # the plain layout when both give the same bytes
+            mapped[key] = [initializer.name, mapped[key][1], list(initializer.dims), perm, digest]
+            taken.add(key)
+    finally:
+        for f in files.values():
+            f.close()
+    print("Mapped {} of {} weights to engine weights{}".format(
+        sum(entry[0] is not None for entry in mapped.values()), len(mapped),
+        ", {} of them are in the graph twice and stay fixed".format(len(duplicated)) if duplicated else ""))
+    return mapped
+
+
 class TRT_MODEL_CONVERSION_BASE:
     def __init__(self):
         self.output_dir = folder_paths.get_output_directory()
@@ -504,6 +567,7 @@ class TRT_MODEL_CONVERSION_BASE:
             "quantize": (s.QUANTIZE_MODES, {"default": "none", "tooltip": "Explicit Q/DQ quantization of the exported graph with NVIDIA Model Optimizer, on top of the weight dtype. int8 uses entropy calibration (max on failure), fp8 uses max calibration. fp8 measured clearly more accurate than int8 at a similar engine size."}),
             "calibration_samples": ("INT", {"default": 16, "min": 1, "max": 256, "tooltip": "Number of synthetic samples used to calibrate the quantization ranges: noisy latents spread over the noise schedule, each paired with its timestep, and unit normal conditioning."}),
             "tf32": ("BOOLEAN", {"default": True, "tooltip": "Allow TensorFloat-32 for the fp32 parts of the network, TensorRT has it on by default. Off computes them in strict fp32."}),
+            "refittable": ("BOOLEAN", {"default": False, "tooltip": "Build the engine so that the TensorRT Loader can change its weights, which is how LoRAs are applied to it. Costs about 7% speed on Stable Diffusion 1.5. Not available for INT8 or FP8 engines."}),
         }
 
     @classmethod
@@ -582,6 +646,7 @@ class TRT_MODEL_CONVERSION_BASE:
         quantize,
         calibration_samples,
         tf32,
+        refittable,
         batch_size_min,
         batch_size_opt,
         batch_size_max,
@@ -602,9 +667,9 @@ class TRT_MODEL_CONVERSION_BASE:
         if spec is None:
             print("ERROR: model not supported.")
             return ()
-        # The engine is exported from the plain checkpoint weights, it cannot include LoRA or model patches.
+        # The engine holds the checkpoint weights. LoRAs and other patches are applied by the loader, which refits the engine.
         if model.patches or model.weight_wrapper_patches or any(k.partition(".")[0] == "diffusion_model" for k in model.object_patches):
-            raise ValueError("Remove the LoRA and model patch nodes before this node, the engine is exported from the plain checkpoint weights.")
+            raise ValueError("The engine is exported from the plain checkpoint weights. Connect LoRA and model patch nodes to the output of the TensorRT Loader instead of this node.")
 
         # fp8/fp4 weights are cast on the fly by comfy, the exported graph needs dense weights in the compute dtype.
         # comfy casts fp8 e5m2 to fp32: bf16 has the same exponent range and is the only dense dtype that fits a 12B model.
@@ -614,6 +679,7 @@ class TRT_MODEL_CONVERSION_BASE:
             dtype = torch.bfloat16
         if precision != "auto":
             dtype = self.DTYPES[precision]
+        refittable = refittable and quantize == "none"  # a quantized engine keeps the scales of the checkpoint weights
 
         comfy.model_management.unload_all_models()  # unpatches the clones of this model, the snapshot has to see the checkpoint weights
         saved_weights = _snapshot_weights(unet)  # the export must not leave the model expanded or in another dtype
@@ -701,6 +767,7 @@ class TRT_MODEL_CONVERSION_BASE:
                 for module, function in zip(fused_attention, attention_functions):
                     module.function = function
                 comfy.ldm.moss_image.model.MOSSImage.rope = moss_rope
+            export_weights = unet.state_dict()  # dense and in the export dtype: what the engine is built from
             del export_inputs, export_model
 
             if not is_static and (height_min != height_max or width_min != width_max):
@@ -708,6 +775,9 @@ class TRT_MODEL_CONVERSION_BASE:
                 if changed:
                     print("Computing {} group norms in fp32: TensorRT outputs NaN for them in engines with a dynamic height or width.".format(changed))
 
+            # the map has to be read from the ONNX, the loader cannot read weights back from the engine
+            weights = _weights_map(output_onnx, export_weights) if refittable else None
+            del export_weights
             _restore_weights(saved_weights)  # releases the copy on the export device
             comfy.model_management.soft_empty_cache()
 
@@ -747,6 +817,8 @@ class TRT_MODEL_CONVERSION_BASE:
                 config.set_flag(trt.BuilderFlag.TF32)
             else:
                 config.clear_flag(trt.BuilderFlag.TF32)  # TensorRT enables TF32 by default
+            if refittable:
+                config.set_flag(trt.BuilderFlag.REFIT)
             profile = builder.create_optimization_profile()
             self._setup_timing_cache(config)
             config.progress_monitor = TQDMProgressMonitor()
@@ -816,6 +888,9 @@ class TRT_MODEL_CONVERSION_BASE:
             with open(output_trt_engine, "wb") as f:
                 f.write(serialized_engine)
 
+            if refittable:
+                with open(os.path.splitext(output_trt_engine)[0] + ".weights.json", "w", encoding="utf-8") as f:
+                    json.dump({"weights": weights}, f)
 
             self._save_timing_cache(config)
         finally:
@@ -861,6 +936,7 @@ class DYNAMIC_TRT_MODEL_CONVERSION(TRT_MODEL_CONVERSION_BASE):
         quantize,
         calibration_samples,
         tf32,
+        refittable,
         batch_size_min,
         batch_size_opt,
         batch_size_max,
@@ -882,7 +958,8 @@ class DYNAMIC_TRT_MODEL_CONVERSION(TRT_MODEL_CONVERSION_BASE):
             quantize,
             calibration_samples,
             tf32,
-                batch_size_min,
+            refittable,
+            batch_size_min,
             batch_size_opt,
             batch_size_max,
             height_min,
@@ -926,6 +1003,7 @@ class STATIC_TRT_MODEL_CONVERSION(TRT_MODEL_CONVERSION_BASE):
         quantize,
         calibration_samples,
         tf32,
+        refittable,
         batch_size_opt,
         height_opt,
         width_opt,
@@ -939,7 +1017,8 @@ class STATIC_TRT_MODEL_CONVERSION(TRT_MODEL_CONVERSION_BASE):
             quantize,
             calibration_samples,
             tf32,
-                batch_size_opt,
+            refittable,
+            batch_size_opt,
             batch_size_opt,
             batch_size_opt,
             height_opt,
