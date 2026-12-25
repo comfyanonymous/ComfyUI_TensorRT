@@ -40,7 +40,11 @@ class TrTUnet:
         with open(engine_path, "rb") as f:
             self.engine = runtime.deserialize_cuda_engine(f.read())
         self.context = self.engine.create_execution_context()
-        self.dtype = torch.float16
+        self.input_names = [self.engine.get_tensor_name(i) for i in range(self.engine.num_io_tensors)
+                            if self.engine.get_tensor_mode(self.engine.get_tensor_name(i)) == trt.TensorIOMode.INPUT]
+        self.output_name = [self.engine.get_tensor_name(i) for i in range(self.engine.num_io_tensors)
+                            if self.engine.get_tensor_mode(self.engine.get_tensor_name(i)) == trt.TensorIOMode.OUTPUT][0]
+        self.dtype = trt_datatype_to_torch(self.engine.get_tensor_dtype("x"))
 
     def set_bindings_shape(self, inputs, split_batch):
         for k in inputs:
@@ -49,14 +53,17 @@ class TrTUnet:
             self.context.set_input_shape(k, shape)
 
     def __call__(self, x, timesteps, context, y=None, control=None, transformer_options=None, **kwargs):
-        model_inputs = {"x": x, "timesteps": timesteps, "context": context}
-
-        if y is not None:
-            model_inputs["y"] = y
-
-        for i in range(len(model_inputs), self.engine.num_io_tensors - 1):
-            name = self.engine.get_tensor_name(i)
-            model_inputs[name] = kwargs[name]
+        available = {"x": x, "timesteps": timesteps, "timestep": timesteps, "context": context, "y": y}
+        model_inputs = {}
+        for name in self.input_names:
+            value = available.get(name)
+            if value is None:
+                value = kwargs.get(name)
+            if value is None and name == "attention_mask":
+                value = torch.ones((context.shape[0], context.shape[1]), device=x.device, dtype=x.dtype)
+            if value is None:
+                raise ValueError(f"TensorRT engine input '{name}' was not provided by the model.")
+            model_inputs[name] = value
 
         batch_size = x.shape[0]
         dims = self.engine.get_tensor_profile_shape(self.engine.get_tensor_name(0), 0)
@@ -77,7 +84,7 @@ class TrTUnet:
             data_type = self.engine.get_tensor_dtype(k)
             model_inputs_converted[k] = model_inputs[k].to(dtype=trt_datatype_to_torch(data_type))
 
-        output_binding_name = self.engine.get_tensor_name(len(model_inputs))
+        output_binding_name = self.output_name
         out_shape = self.engine.get_tensor_shape(output_binding_name)
         out_shape = list(out_shape)
 
@@ -114,7 +121,7 @@ class TensorRTLoader:
     @classmethod
     def INPUT_TYPES(s):
         return {"required": {"unet_name": (folder_paths.get_filename_list("tensorrt"), ),
-                             "model_type": (["sdxl_base", "sdxl_refiner", "sd1.x", "sd2.x-768v", "svd", "sd3", "auraflow", "flux_dev", "flux_schnell"], ),
+                             "model_type": (["sdxl_base", "sdxl_refiner", "sd1.x", "sd2.x-768v", "svd", "sd3", "auraflow", "flux_dev", "flux_schnell", "flux2", "flux3", "chroma", "lumina2", "z_image", "qwen_image", "pixart_alpha", "pixart_sigma", "moss_image"], ),
                              }}
     RETURN_TYPES = ("MODEL",)
     FUNCTION = "load_unet"
@@ -154,16 +161,15 @@ class TensorRTLoader:
             conf = comfy.supported_models.AuraFlow({})
             conf.unet_config["disable_unet_model_creation"] = True
             model = conf.get_model({})
-        elif model_type == "flux_dev":
-            conf = comfy.supported_models.Flux({})
+        else:
+            conf = {"flux_dev": comfy.supported_models.Flux, "flux_schnell": comfy.supported_models.FluxSchnell,
+                    "flux2": comfy.supported_models.Flux2, "flux3": comfy.supported_models.Flux3,
+                    "chroma": comfy.supported_models.Chroma, "lumina2": comfy.supported_models.Lumina2,
+                    "z_image": comfy.supported_models.ZImage, "qwen_image": comfy.supported_models.QwenImage,
+                    "pixart_alpha": comfy.supported_models.PixArtAlpha, "pixart_sigma": comfy.supported_models.PixArtSigma,
+                    "moss_image": comfy.supported_models.MOSSImage}[model_type]({})
             conf.unet_config["disable_unet_model_creation"] = True
             model = conf.get_model({})
-            unet.dtype = torch.bfloat16 #TODO: autodetect
-        elif model_type == "flux_schnell":
-            conf = comfy.supported_models.FluxSchnell({})
-            conf.unet_config["disable_unet_model_creation"] = True
-            model = conf.get_model({})
-            unet.dtype = torch.bfloat16 #TODO: autodetect
         model.diffusion_model = unet
         model.memory_required = lambda *args, **kwargs: 0 #always pass inputs batched up as much as possible, our TRT code will handle batch splitting
 
