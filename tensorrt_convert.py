@@ -181,8 +181,10 @@ class FLUX3_EXPORT(torch.nn.Module):
 
 # Describes one model family: a wrapper factory, the tensor inputs, how many conditioning
 # tokens one "context" unit holds, the dynamic axes of each input and whether the batch axis is frames.
+# CLIP text encoders pad to 77 tokens; every other text encoder in ComfyUI passes the true token count,
+# so for those families one unit is one token. Flux 3 pads to 80 tokens and stacks 8 hidden layers.
 class ModelSpec:
-    def __init__(self, wrapper, inputs, context_len, axes, is_video=False, time_range=1000.0):
+    def __init__(self, wrapper, inputs, axes, is_video=False, time_range=1000.0, context_len=(1, 1)):
         self.wrapper = wrapper
         self.inputs = inputs  # list of (name, shape) for a (batch, height, width, context) point
         self.context_len = context_len  # (min, base) tokens per context unit
@@ -219,8 +221,8 @@ def _model_spec(model, unet, num_video_frames):
              ("timesteps", time_shape),
              ("context", context_shape(cfg["context_dim"])),
              ("y", lambda b, h, w, c: (b, cfg["adm_in_channels"]))],
-            (1, 1),
-            {"x": x_axes, "timesteps": time_axes, "context": context_axes, "y": time_axes},
+            context_len=(1, 1),
+            axes={"x": x_axes, "timesteps": time_axes, "context": context_axes, "y": time_axes},
             is_video=True,
         )
     unsupported = (mb.LongCatImage, mb.QwenImage21, mb.HiDream, mb.HiDreamO1, mb.HunyuanImage21,
@@ -237,14 +239,13 @@ def _model_spec(model, unet, num_video_frames):
         return ModelSpec(
             FLUX3_EXPORT,
             [("x", latent_shape), ("timestep", time_shape), ("context", context_shape(context_dim))],
-            (256, 256),
-            {"x": x_axes, "timestep": time_axes, "context": context_axes},
+            axes={"x": x_axes, "timestep": time_axes, "context": context_axes},
+            context_len=(80, 80) if isinstance(model, mb.Flux3) else (1, 1),  # the Flux 3 tokenizer pads the text to 80 tokens
         )
     if isinstance(model, mb.Chroma):  # subclass of Flux but takes no vector input
         return ModelSpec(
             lambda unet, to: FLUX_EXPORT(unet, to, True),
             [("x", latent_shape), ("timestep", time_shape), ("context", context_shape(cfg["context_in_dim"])), ("guidance", time_shape)],
-            (256, 256),
             {"x": x_axes, "timestep": time_axes, "context": context_axes, "guidance": time_axes},
         )
     if isinstance(model, mb.Flux):
@@ -256,9 +257,7 @@ def _model_spec(model, unet, num_video_frames):
         if getattr(unet, "guidance_embed", True):
             inputs.append(("guidance", time_shape))
             axes["guidance"] = time_axes
-        return ModelSpec(lambda unet, to: FLUX_EXPORT(unet, to, "guidance" in axes), inputs,
-                         (512, 512) if isinstance(model, mb.Flux2) else (256, 256),  # Flux2 pads the text to 512 tokens
-                         axes)
+        return ModelSpec(lambda unet, to: FLUX_EXPORT(unet, to, "guidance" in axes), inputs, axes=axes)
     if isinstance(model, mb.PixArt):
         inputs = [("x", lambda b, h, w, c: (b, channels, h // scale, w // scale)),
                   ("timesteps", time_shape),
@@ -268,12 +267,11 @@ def _model_spec(model, unet, num_video_frames):
             inputs += [("c_size", lambda b, h, w, c: (b, 2)), ("c_ar", lambda b, h, w, c: (b, 1))]
             axes["c_size"] = time_axes
             axes["c_ar"] = time_axes
-        return ModelSpec(PIXART_EXPORT, inputs, (cfg.get("model_max_length", 120),) * 2, axes)
+        return ModelSpec(PIXART_EXPORT, inputs, axes=axes)
     if isinstance(model, mb.Lumina2):
         return ModelSpec(
             LUMINA_EXPORT,
             [("x", latent_shape), ("timesteps", time_shape), ("context", context_shape(cfg["cap_feat_dim"]))],
-            (256, 256),
             {"x": x_axes, "timesteps": time_axes, "context": context_axes},
             time_range=1.0,  # the model scales the timestep by 1000 itself
         )
@@ -282,13 +280,12 @@ def _model_spec(model, unet, num_video_frames):
             QWEN_EXPORT,
             [("x", latent_shape), ("timestep", time_shape),
              ("context", context_shape(unet.txt_norm.weight.shape[0])), ("attention_mask", lambda b, h, w, c: (b, c))],
-            (512, 512),
             {"x": x_axes, "timestep": time_axes, "context": context_axes, "attention_mask": context_axes},
         )
     if isinstance(model, mb.BaseModel):  # SD1.x/SD2.x/SDXL/SD3/AuraFlow
         if isinstance(model, mb.AuraFlow):
             context_dim = cfg["cond_seq_dim"]
-            context_len = (256, 256)
+            context_len = (1, 1)
             y_dim = 0
         elif isinstance(model, mb.SD3):
             context_dim = cfg["context_dim"]
@@ -298,6 +295,8 @@ def _model_spec(model, unet, num_video_frames):
             context_len = (77, 154)
             y_dim = 2048
         else:
+            if "context_dim" not in cfg:  # the other BaseModel families take inputs this node has no rule for
+                return None
             context_dim = cfg["context_dim"]
             context_len = (77, 77)
             y_dim = model.adm_channels or 0
@@ -308,12 +307,25 @@ def _model_spec(model, unet, num_video_frames):
         if y_dim > 0:
             inputs.append(("y", lambda b, h, w, c: (b, y_dim)))
             axes["y"] = time_axes
-        return ModelSpec(lambda unet, to: UNET_EXPORT(unet, to, "y" in axes), inputs, context_len, axes)
+        return ModelSpec(lambda unet, to: UNET_EXPORT(unet, to, "y" in axes), inputs, axes=axes, context_len=context_len)
     return None
 
 
-def _int(default, min, max, step=1):
-    return ("INT", {"default": default, "min": min, "max": max, "step": step})
+def _int(default, min, max, step=1, tooltip=None):
+    options = {"default": default, "min": min, "max": max, "step": step}
+    if tooltip is not None:
+        options["tooltip"] = tooltip
+    return ("INT", options)
+
+
+CONTEXT_TOOLTIPS = {
+    "min": "Lowest text length the engine accepts, in context units: 77 tokens for UNet models (SD, SDXL), single tokens for transformer models.",
+    "opt": "Text length the engine is optimized for, in context units: 77 tokens for UNet models (SD, SDXL), single tokens for transformer models.",
+    "max": "Highest text length the engine accepts, in context units: 77 tokens for UNet models (SD, SDXL), single tokens for transformer models.",
+}
+
+def _context_int(name):
+    return _int(1, 1, 8192, tooltip=CONTEXT_TOOLTIPS[name])
 
 
 ONNX_DTYPE = {torch.float16: TensorProto.FLOAT16, torch.bfloat16: TensorProto.BFLOAT16, torch.float32: TensorProto.FLOAT}
@@ -355,9 +367,10 @@ def _moss_rope_export(self, h, w, text_len, device, transformer_options={}, ref_
 
     n_img = h * w
     idx = torch.arange(n_img, device=device, dtype=torch.float32)
+    # the text column is added to zeros instead of torch.full(float(text_len)): text_len can be a symbolic size
     img = torch.stack([
         torch.zeros(n_img, device=device, dtype=torch.float32),
-        torch.full((n_img,), float(text_len + f_offset + shift_t), device=device, dtype=torch.float32),
+        torch.zeros(n_img, device=device, dtype=torch.float32) + (text_len + f_offset + shift_t),
         (torch.div(idx, w, rounding_mode="floor") - (h - 1) / 2) * float(scales[2] != 0) + shift_y,
         (torch.remainder(idx, w) - (w - 1) / 2) * float(scales[3] != 0) + shift_x,
     ], dim=-1)
@@ -444,6 +457,30 @@ def _upcast_instance_norm(onnx_path, dtype):
     return changed
 
 
+def _snapshot_weights(unet):
+    # What the export changes on the model: parameter data (device and dtype), expanded quantized weights and cast
+    # buffers. _restore_weights puts it back, the model has to be the same after the node as before.
+    params = [(param, param.data) for param in unet.parameters()]
+    modules = []
+    for module in unet.modules():
+        tensors = {name: value for name, value in module.__dict__.items() if isinstance(value, torch.Tensor)}
+        modules.append((module, dict(module._parameters), dict(module._buffers), tensors))
+    return params, modules
+
+
+def _restore_weights(snapshot):
+    params, modules = snapshot
+    for module, parameters, buffers, tensors in modules:
+        module._parameters.clear()
+        module._parameters.update(parameters)
+        module._buffers.clear()
+        module._buffers.update(buffers)
+        for name, value in tensors.items():
+            module.__dict__[name] = value
+    for param, data in params:
+        param.data = data
+
+
 class TRT_MODEL_CONVERSION_BASE:
     def __init__(self):
         self.output_dir = folder_paths.get_output_directory()
@@ -466,7 +503,7 @@ class TRT_MODEL_CONVERSION_BASE:
             "precision": (s.PRECISIONS, {"default": "auto", "tooltip": "Weight dtype of the exported graph. TensorRT 11 networks are strongly typed, so this is the engine precision. auto keeps the dtype the model was loaded in."}),
             "quantize": (s.QUANTIZE_MODES, {"default": "none", "tooltip": "Explicit Q/DQ quantization of the exported graph with NVIDIA Model Optimizer, on top of the weight dtype. int8 uses entropy calibration (max on failure), fp8 uses max calibration. fp8 measured clearly more accurate than int8 at a similar engine size."}),
             "calibration_samples": ("INT", {"default": 16, "min": 1, "max": 256, "tooltip": "Number of synthetic samples used to calibrate the quantization ranges: noisy latents spread over the noise schedule, each paired with its timestep, and unit normal conditioning."}),
-            "tf32": ("BOOLEAN", {"default": True, "tooltip": "Allow TensorFloat-32 for the fp32 parts of the network (BuilderFlag.TF32)."}),
+            "tf32": ("BOOLEAN", {"default": True, "tooltip": "Allow TensorFloat-32 for the fp32 parts of the network, TensorRT has it on by default. Off computes them in strict fp32."}),
         }
 
     @classmethod
@@ -476,7 +513,8 @@ class TRT_MODEL_CONVERSION_BASE:
     def _quantize(self, onnx_path, mode, method, calibration_data, dtype, weight_bytes, output_path):
         # onnxruntime has no bf16 kernels on the CPU EP, calibrate on the GPU whenever the graph fits in VRAM
         free = comfy.model_management.get_free_memory(comfy.model_management.get_torch_device())
-        eps = ["cuda:0", "cpu"] if weight_bytes + (weight_bytes >> 3) + (1 << 29) < free else ["cpu"]
+        device = comfy.model_management.get_torch_device()
+        eps = ["cuda:{}".format(device.index if device.index is not None else torch.cuda.current_device()), "cpu"] if weight_bytes + (weight_bytes >> 3) + (1 << 29) < free else ["cpu"]
         modelopt_onnx.quantize(
             onnx_path,
             quantize_mode=mode,
@@ -559,14 +597,14 @@ class TRT_MODEL_CONVERSION_BASE:
         num_video_frames,
         is_static: bool,
     ):
-        # the system temp dir: the ONNX of a large model is many GB and the ComfyUI dir may be on a slow mount
-        output_onnx = os.path.join(tempfile.mkdtemp(prefix="comfyui_tensorrt_"), "model.onnx")
-
         unet = model.model.diffusion_model
         spec = _model_spec(model.model, unet, num_video_frames)
         if spec is None:
             print("ERROR: model not supported.")
             return ()
+        # The engine is exported from the plain checkpoint weights, it cannot include LoRA or model patches.
+        if model.patches or model.weight_wrapper_patches or any(k.partition(".")[0] == "diffusion_model" for k in model.object_patches):
+            raise ValueError("Remove the LoRA and model patch nodes before this node, the engine is exported from the plain checkpoint weights.")
 
         # fp8/fp4 weights are cast on the fly by comfy, the exported graph needs dense weights in the compute dtype.
         # comfy casts fp8 e5m2 to fp32: bf16 has the same exponent range and is the only dense dtype that fits a 12B model.
@@ -577,42 +615,55 @@ class TRT_MODEL_CONVERSION_BASE:
         if precision != "auto":
             dtype = self.DTYPES[precision]
 
-        # comfy quantized weights (QuantizedTensor) only dequantize inside their own kernels, which have no ONNX form
-        quantized_tensor = getattr(comfy.quant_ops, "QuantizedTensor", ())
-        for module in unet.modules():
-            weight = getattr(module, "weight", None)
-            if isinstance(weight, quantized_tensor):
-                module.weight = torch.nn.Parameter(weight.dequantize().to(dtype), requires_grad=False)
-
-        device = comfy.model_management.get_torch_device()
-        weight_bytes = sum(p.numel() for p in unet.parameters()) * torch.empty((), dtype=dtype).element_size()
-        if weight_bytes + (4 << 30) > comfy.model_management.get_free_memory(device):  # tracing needs headroom beyond the weights
-            comfy.model_management.unload_all_models()
-            device = torch.device("cpu")
-        else:
-            comfy.model_management.load_models_gpu([model], force_patch_weights=True, force_full_load=True)
-        unet.to(device=device, dtype=dtype)
-        unet.eval()
-        print("Exporting {} in {} on {} ({:.1f} GiB of weights)".format(type(unet).__name__, dtype, device, weight_bytes / 2**30))
-
-        if spec.is_video:  # the engine batch is frames * batch
-            batch_size_min = num_video_frames * batch_size_min
-            batch_size_opt = num_video_frames * batch_size_opt
-            batch_size_max = num_video_frames * batch_size_max
-
-        transformer_options = model.model_options['transformer_options'].copy()
-        export_model = spec.wrapper(unet, transformer_options)
-        context_min_len, context_len = spec.context_len
-        input_names = [name for name, _ in spec.inputs]
-
-        def shapes(batch, height, width, context):
-            return {name: fn(batch, height, width, context) for name, fn in spec.inputs}
-
-        inputs_shapes_min = shapes(batch_size_min, height_min, width_min, context_min * context_min_len)
-        inputs_shapes_opt = shapes(batch_size_opt, height_opt, width_opt, context_opt * context_len)
-        inputs_shapes_max = shapes(batch_size_max, height_max, width_max, context_max * context_len)
-
+        comfy.model_management.unload_all_models()  # unpatches the clones of this model, the snapshot has to see the checkpoint weights
+        saved_weights = _snapshot_weights(unet)  # the export must not leave the model expanded or in another dtype
+        output_onnx = None
         try:
+            # comfy quantized weights (QuantizedTensor) only dequantize inside their own kernels, which have no ONNX form
+            quantized_tensor = getattr(comfy.quant_ops, "QuantizedTensor", ())
+            for module in unet.modules():
+                weight = getattr(module, "weight", None)
+                if isinstance(weight, quantized_tensor):
+                    module.weight = torch.nn.Parameter(weight.dequantize().to(dtype), requires_grad=False)
+
+            device = comfy.model_management.get_torch_device()
+            weight_bytes = sum(p.numel() for p in unet.parameters()) * torch.empty((), dtype=dtype).element_size()
+            if weight_bytes + (4 << 30) > comfy.model_management.get_free_memory(device):  # tracing needs headroom beyond the weights
+                device = torch.device("cpu")
+            unet.to(device=device, dtype=dtype)
+            unet.eval()
+            print("Exporting {} in {} on {} ({:.1f} GiB of weights)".format(type(unet).__name__, dtype, device, weight_bytes / 2**30))
+
+            if spec.is_video:  # the engine batch is frames * batch
+                batch_size_min = num_video_frames * batch_size_min
+                batch_size_opt = num_video_frames * batch_size_opt
+                batch_size_max = num_video_frames * batch_size_max
+
+            transformer_options = model.model_options['transformer_options'].copy()
+            export_model = spec.wrapper(unet, transformer_options)
+            export_model.eval()
+            context_unit_min, context_unit = spec.context_len
+            if context_unit == 1:  # the text length of these models is the token count: pick a usual range when the inputs are left at 1
+                if is_static and context_opt == 1:
+                    context_opt = 256
+                elif not is_static and (context_min, context_opt, context_max) == (1, 1, 1):
+                    context_min, context_opt, context_max = 8, 256, 512
+            if is_static:
+                print("The engine takes {} text tokens".format(context_opt * context_unit))
+            else:
+                print("The engine takes {} to {} text tokens, {} work best".format(
+                    context_min * context_unit_min, context_max * context_unit, context_opt * context_unit))
+            input_names = [name for name, _ in spec.inputs]
+
+            def shapes(batch, height, width, context):
+                return {name: fn(batch, height, width, context) for name, fn in spec.inputs}
+
+            inputs_shapes_min = shapes(batch_size_min, height_min, width_min, context_min * context_unit_min)
+            inputs_shapes_opt = shapes(batch_size_opt, height_opt, width_opt, context_opt * context_unit)
+            inputs_shapes_max = shapes(batch_size_max, height_max, width_max, context_max * context_unit)
+
+            # the system temp dir: the ONNX of a large model is many GB and the ComfyUI dir may be on a slow mount
+            output_onnx = os.path.join(tempfile.mkdtemp(prefix="comfyui_tensorrt_"), "model.onnx")
             export_inputs = tuple(
                 torch.zeros(inputs_shapes_opt[name], device=device, dtype=torch.float32 if name in FLOAT32_INPUTS else dtype)
                 for name in input_names
@@ -651,13 +702,14 @@ class TRT_MODEL_CONVERSION_BASE:
                     module.function = function
                 comfy.ldm.moss_image.model.MOSSImage.rope = moss_rope
             del export_inputs, export_model
-            comfy.model_management.unload_all_models()
-            comfy.model_management.soft_empty_cache()
 
             if not is_static and (height_min != height_max or width_min != width_max):
                 changed = _upcast_instance_norm(output_onnx, dtype)
                 if changed:
                     print("Computing {} group norms in fp32: TensorRT outputs NaN for them in engines with a dynamic height or width.".format(changed))
+
+            _restore_weights(saved_weights)  # releases the copy on the export device
+            comfy.model_management.soft_empty_cache()
 
             if quantize != "none":
                 if modelopt_onnx is None:
@@ -693,6 +745,8 @@ class TRT_MODEL_CONVERSION_BASE:
             config = builder.create_builder_config()
             if tf32:
                 config.set_flag(trt.BuilderFlag.TF32)
+            else:
+                config.clear_flag(trt.BuilderFlag.TF32)  # TensorRT enables TF32 by default
             profile = builder.create_optimization_profile()
             self._setup_timing_cache(config)
             config.progress_monitor = TQDMProgressMonitor()
@@ -762,9 +816,12 @@ class TRT_MODEL_CONVERSION_BASE:
             with open(output_trt_engine, "wb") as f:
                 f.write(serialized_engine)
 
+
             self._save_timing_cache(config)
         finally:
-            shutil.rmtree(os.path.dirname(output_onnx), ignore_errors=True)
+            _restore_weights(saved_weights)
+            if output_onnx is not None:
+                shutil.rmtree(os.path.dirname(output_onnx), ignore_errors=True)
 
         return ()
 
@@ -789,9 +846,9 @@ class DYNAMIC_TRT_MODEL_CONVERSION(TRT_MODEL_CONVERSION_BASE):
                 "width_min": _int(512, 256, 4096, 64),
                 "width_opt": _int(512, 256, 4096, 64),
                 "width_max": _int(512, 256, 4096, 64),
-                "context_min": _int(1, 1, 128),
-                "context_opt": _int(1, 1, 128),
-                "context_max": _int(1, 1, 128),
+                "context_min": _context_int("min"),
+                "context_opt": _context_int("opt"),
+                "context_max": _context_int("max"),
                 "num_video_frames": _int(14, 0, 1000),
             },
         }
@@ -825,7 +882,7 @@ class DYNAMIC_TRT_MODEL_CONVERSION(TRT_MODEL_CONVERSION_BASE):
             quantize,
             calibration_samples,
             tf32,
-            batch_size_min,
+                batch_size_min,
             batch_size_opt,
             batch_size_max,
             height_min,
@@ -856,7 +913,7 @@ class STATIC_TRT_MODEL_CONVERSION(TRT_MODEL_CONVERSION_BASE):
                 "batch_size_opt": _int(1, 1, 100),
                 "height_opt": _int(512, 256, 4096, 64),
                 "width_opt": _int(512, 256, 4096, 64),
-                "context_opt": _int(1, 1, 128),
+                "context_opt": _context_int("opt"),
                 "num_video_frames": _int(14, 0, 1000),
             },
         }
@@ -882,7 +939,7 @@ class STATIC_TRT_MODEL_CONVERSION(TRT_MODEL_CONVERSION_BASE):
             quantize,
             calibration_samples,
             tf32,
-            batch_size_opt,
+                batch_size_opt,
             batch_size_opt,
             batch_size_opt,
             height_opt,
